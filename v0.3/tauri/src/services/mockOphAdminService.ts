@@ -492,8 +492,7 @@ function buildDatabaseChildren(
           settingMode: category.settingMode,
           children: moduleRows
             .filter((module) => {
-              const parentModuleGuid = String(module.parentmoduleguid ?? '')
-              return Number(module.settingmode) === category.settingMode && parentModuleGuid === ''
+              return Number(module.settingmode) === category.settingMode && isRootModule(module)
             })
             .map((module) => buildModuleNode(database, accountId, module, moduleRows, columnRows)),
         })),
@@ -917,6 +916,22 @@ async function listModulesBySettingMode(
   return invoke<MetadataRow[]>('list_modules', { config, accountId, databaseName, settingMode })
 }
 
+// Category lists show roots; retain the full list for detail editors and lookups.
+async function listRootModulesBySettingMode(
+  config: OphConnectionConfig,
+  accountId: string,
+  databaseName: string,
+  settingMode: number,
+): Promise<MetadataRow[]> {
+  const rows = await listModulesBySettingMode(config, accountId, databaseName, settingMode)
+  return rows.filter(isRootModule)
+}
+
+function isRootModule(row: MetadataRow): boolean {
+  const parentKey = Object.keys(row).find((key) => key.toLowerCase() === 'parentmoduleguid')
+  return String(parentKey ? row[parentKey] ?? '' : '').trim() === ''
+}
+
 async function listModuleTree(config: OphConnectionConfig, accountId: string, databaseName: string): Promise<MetadataRow[]> {
   return invoke<MetadataRow[]>('list_module_tree', { config, accountId, databaseName })
 }
@@ -1145,6 +1160,7 @@ export const ophAdminService = {
   listModuleNumbering,
   listModuleMails,
   listModulesBySettingMode,
+  listRootModulesBySettingMode,
   listModuleStatuses,
   listModuleStatusStates,
   listModuleThemePages,

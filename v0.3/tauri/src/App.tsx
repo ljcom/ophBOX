@@ -2993,7 +2993,7 @@ function Workspace({
           title="Modules"
           sourceTable="modl"
           loadRows={(config, accountId, databaseName) =>
-            ophAdminService.listModulesBySettingMode(config, accountId, databaseName, settingMode)
+            ophAdminService.listRootModulesBySettingMode(config, accountId, databaseName, settingMode)
           }
           onRefreshTree={() => {
             const node = findTreeNode(tree, selection.id)
@@ -4223,10 +4223,10 @@ function ModuleDetailOverlay({
                   <select value={draft[field] ?? ''} disabled={isSaving} onChange={(event) => setDraft((current) => ({ ...current, [field]: event.target.value }))}>
                     {moduleSettingModeOptions.map((option) => <option key={option.value} value={option.value}>{option.value} — {option.label}</option>)}
                   </select>
-                ) : options[field] ? (
+                ) : ['parentmoduleguid', 'accountdbguid', 'themepageguid', 'modulestatusguid', 'modulegroupguid'].includes(field) ? (
                   <select value={draft[field] ?? ''} disabled={isSaving} onChange={(event) => setDraft((current) => ({ ...current, [field]: event.target.value }))}>
                     <option value="">None</option>
-                    {options[field].filter((option) => option.value).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                    {(options[field] ?? []).filter((option) => option.value).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                   </select>
                 ) : (
                   <input value={draft[field] ?? ''} disabled={isSaving} onChange={(event) => setDraft((current) => ({ ...current, [field]: event.target.value }))} />
@@ -4502,6 +4502,7 @@ function MetadataTable({
     settingmode: 'Setting Mode',
     accountdb: 'Account DB',
     parentmodule: 'Parent Module',
+    parentmoduleguid: 'Parent Module',
     orderno: 'Order No',
     needlogin: 'Need Login',
     themepage: 'Theme Page',
@@ -4860,8 +4861,8 @@ function MetadataTable({
             uppergroupguid: options,
           })
         })
-        .catch(() => {
-          if (!cancelled) setModuleRelationOptions({})
+        .catch((error) => {
+          if (!cancelled) setActionError(`Cannot load module options: ${String(error)}`)
         })
 
       return () => {
@@ -4880,8 +4881,8 @@ function MetadataTable({
             })).filter((option) => option.value),
           })
         })
-        .catch(() => {
-          if (!cancelled) setModuleRelationOptions({})
+        .catch((error) => {
+          if (!cancelled) setActionError(`Cannot load module options: ${String(error)}`)
         })
 
       return () => {
@@ -4889,14 +4890,22 @@ function MetadataTable({
       }
     }
 
-    Promise.all([
+    setModuleRelationOptions({ parentmoduleguid: [], accountdbguid: [], themepageguid: [], modulestatusguid: [], modulegroupguid: [] })
+    Promise.allSettled([
       ophAdminService.listModuleStatuses(config, selection.accountId, selection.databaseName),
       ophAdminService.listModuleGroups(config, selection.accountId, selection.databaseName),
       ophAdminService.listAccountDatabases(config, selection.accountId, selection.databaseName),
       ophAdminService.listModuleThemePages(config, selection.accountId, selection.databaseName),
       ophAdminService.listModuleTree(config, selection.accountId, selection.databaseName),
-    ]).then(([statuses, groups, accountDatabases, themePages, modules]) => {
+    ]).then((results) => {
+      const [statuses, groups, accountDatabases, themePages, modules] = results.map((result) =>
+        result.status === 'fulfilled' ? result.value : [],
+      )
       if (cancelled) return
+      const failures = results.flatMap((result, index) => result.status === 'rejected'
+        ? [`${['module statuses', 'module groups', 'account databases', 'theme pages', 'parent modules'][index]}: ${String(result.reason)}`]
+        : [])
+      if (failures.length) setActionError(`Cannot load module options: ${failures.join('; ')}`)
       setModuleRelationOptions({
         parentmoduleguid: modules.map((row) => ({
           value: String(row.moduleguid ?? ''),
@@ -4919,8 +4928,8 @@ function MetadataTable({
           label: [row.themecode, row.pageurl].filter(Boolean).join(' — ') || String(row.themepageguid ?? ''),
         })),
       })
-    }).catch(() => {
-      if (!cancelled) setModuleRelationOptions({})
+    }).catch((error) => {
+      if (!cancelled) setActionError(`Cannot load module options: ${String(error)}`)
     })
 
     return () => {
@@ -5500,14 +5509,16 @@ function MetadataTable({
                       {menuIconCatalog.map((icon) => <option key={icon.key} value={icon.key}>{icon.label}</option>)}
                     </select>
                   </div>
-                ) : moduleRelationOptions[column.toLowerCase()] ? (
+                ) : moduleRelationOptions[column.toLowerCase()] || (sourceKey === 'modl' && ['parentmoduleguid', 'accountdbguid', 'themepageguid', 'modulestatusguid', 'modulegroupguid'].includes(column.toLowerCase()))
+                  || (sourceKey === 'modlappr' && ['approvalgroupguid', 'uppergroupguid'].includes(column.toLowerCase()))
+                  || (sourceKey === 'ugrpmodl' && column.toLowerCase() === 'moduleguid') ? (
                   <select
                     value={draftRow[column] ?? String(getCellValue(selectedRow, column) ?? '')}
                     disabled={!isEditing}
                     onChange={(event) => setDraftRow((currentDraft) => ({ ...currentDraft, [column]: event.target.value }))}
                   >
                     <option value="">None</option>
-                    {moduleRelationOptions[column.toLowerCase()]
+                    {(moduleRelationOptions[column.toLowerCase()] ?? [])
                       .filter((option) => option.value && !(column.toLowerCase() === 'parentmoduleguid'
                         && option.value === String(getCellValue(selectedRow, 'moduleguid') ?? '')))
                       .map((option) => (

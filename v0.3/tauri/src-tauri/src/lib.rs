@@ -414,6 +414,41 @@ fn draft_sql_value(row: &serde_json::Value, column: &str) -> String {
     }
 }
 
+// PostgreSQL escape strings preserve apostrophes and backslashes in XML and SQL metadata.
+fn metadata_sql_text(value: &str, postgresql: bool) -> String {
+    if postgresql {
+        format!("E'{}'", escape_sql_value(&value.replace('\\', "\\\\")))
+    } else {
+        format!("N'{}'", escape_sql_value(value))
+    }
+}
+
+fn metadata_draft_sql_value(row: &serde_json::Value, column: &str, postgresql: bool) -> String {
+    if !postgresql { return draft_sql_value(row, column); }
+    let value = draft_field(row, column);
+    if column.ends_with("guid") && value.trim().is_empty() {
+        "null".to_string()
+    } else {
+        metadata_sql_text(&value, true)
+    }
+}
+
+async fn execute_metadata_change(server: &OphServer, database: &str, sql: &str) -> Result<(), String> {
+    if server.database_engine == "postgresql" {
+        let client = connect_postgresql_database(server, database).await?;
+        client.batch_execute(sql).await.map_err(|error| {
+            if let Some(detail) = error.as_db_error() {
+                format!("{}: {}", detail.code().code(), detail.message())
+            } else { error.to_string() }
+        })?;
+    } else {
+        let mut client = connect_sql_server_database(server, database).await?;
+        client.simple_query(sql).await.map_err(|error| error.to_string())?
+            .into_results().await.map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct CrudMapping {
     table_name: &'static str,
@@ -852,7 +887,6 @@ async fn save_metadata_row(
     let mapping = crud_mapping(&source_table)
         .ok_or_else(|| format!("Save is not supported for {source_table} yet."))?;
     let server = selected_server(&config)?;
-    let mut client = connect_sql_server_database(server, &database_name).await?;
     let row_key = json_field(&original_row, mapping.key_field);
     let normalized_source = source_table.to_lowercase();
     if ["modlinfo", "modlcolminfo", "userinfo", "acctinfo"].contains(&normalized_source.as_str()) {
@@ -868,6 +902,8 @@ async fn save_metadata_row(
         }
     }
 
+    let postgresql = server.database_engine == "postgresql";
+    let table = if postgresql { format!("dbo.\"{}\"", mapping.table_name.trim_matches(['[', ']'])) } else { mapping.table_name.to_string() };
     let sql = if row_key.trim().is_empty() {
         let parent_value = match mapping.parent_context {
             Some("moduleGuid") => module_guid.unwrap_or_default(),
@@ -888,33 +924,34 @@ async fn save_metadata_row(
         }
 
         let mut insert_columns = vec![mapping.key_column.to_string()];
-        let mut insert_values = vec!["newid()".to_string()];
+        let mut insert_values = vec![if postgresql { "gen_random_uuid()" } else { "newid()" }.to_string()];
 
         if let Some(parent_column) = mapping.parent_column {
             insert_columns.push(parent_column.to_string());
             if mapping.parent_context == Some("accountId") {
                 insert_values.push(format!(
-                    "(select accountguid from acct where accountid = N'{}')",
-                    escape_sql_value(&parent_value)
+                    "(select accountguid from {}acct where accountid = {})",
+                    if postgresql { "dbo." } else { "" },
+                    metadata_sql_text(&parent_value, postgresql)
                 ));
             } else {
-                insert_values.push(format!("N'{}'", escape_sql_value(&parent_value)));
+                insert_values.push(metadata_sql_text(&parent_value, postgresql));
             }
         }
 
         for column in mapping.writable_columns {
             insert_columns.push(column.to_string());
-            insert_values.push(draft_sql_value(&draft_row, column));
+            insert_values.push(metadata_draft_sql_value(&draft_row, column, postgresql));
         }
 
         if mapping.table_name == "[user]" {
             insert_columns.push("password".to_string());
-            insert_values.push("N''".to_string());
+            insert_values.push(metadata_sql_text("", postgresql));
         }
 
         format!(
             "insert into {} ({}) values ({})",
-            mapping.table_name,
+            table,
             insert_columns.join(", "),
             insert_values.join(", ")
         )
@@ -924,7 +961,7 @@ async fn save_metadata_row(
             .iter()
             .filter(|column| draft_field(&draft_row, column) != draft_field(&original_row, column))
             .map(|column| {
-                format!("{column} = {}", draft_sql_value(&draft_row, column))
+                format!("{column} = {}", metadata_draft_sql_value(&draft_row, column, postgresql))
             })
             .collect::<Vec<_>>();
 
@@ -933,18 +970,16 @@ async fn save_metadata_row(
         }
 
         format!(
-            "update {} set {} where {} = N'{}'",
-            mapping.table_name,
+            "update {} set {} where {} = {}",
+            table,
             assignments.join(", "),
             mapping.key_column,
-            escape_sql_value(&row_key)
+            metadata_sql_text(&row_key, postgresql)
         )
     };
 
-    client
-        .simple_query(sql)
-        .await
-        .map_err(|error| format!("Cannot save {source_table}: {error}"))?;
+    execute_metadata_change(server, &database_name, &sql).await
+        .map_err(|error| format!("Cannot save {source_table} in {database_name} on {}: {error}", server.name))?;
 
     Ok(())
 }
@@ -959,22 +994,17 @@ async fn delete_metadata_row(
     let mapping = crud_mapping(&source_table)
         .ok_or_else(|| format!("Delete is not supported for {source_table} yet."))?;
     let server = selected_server(&config)?;
-    let mut client = connect_sql_server_database(server, &database_name).await?;
     let row_key = json_field(&original_row, mapping.key_field);
 
     if row_key.trim().is_empty() {
         return Err(format!("Cannot delete {source_table}: row key is missing."));
     }
 
-    client
-        .simple_query(format!(
-            "delete from {} where {} = N'{}'",
-            mapping.table_name,
-            mapping.key_column,
-            escape_sql_value(&row_key)
-        ))
-        .await
-        .map_err(|error| format!("Cannot delete {source_table}: {error}"))?;
+    let postgresql = server.database_engine == "postgresql";
+    let table = if postgresql { format!("dbo.\"{}\"", mapping.table_name.trim_matches(['[', ']'])) } else { mapping.table_name.to_string() };
+    let sql = format!("delete from {table} where {} = {}", mapping.key_column, metadata_sql_text(&row_key, postgresql));
+    execute_metadata_change(server, &database_name, &sql).await
+        .map_err(|error| format!("Cannot delete {source_table} in {database_name} on {}: {error}", server.name))?;
 
     Ok(())
 }
@@ -1366,18 +1396,26 @@ async fn delete_account(
         .iter()
         .find(|server| server.id == server_id)
         .ok_or_else(|| format!("Cannot delete account: server {server_id} was not found."))?;
-    let mut client = connect_sql_server_database(server, &core_database_name(server)).await?;
-    let account_id = escape_sql_value(account_id);
-
-    client
-        .execute(
-            format!(
-                "update dbo.acct set isdeleted = 1 where accountid = N'{account_id}' and isnull(isdeleted, 0) <> 1"
-            ),
-            &[],
-        )
-        .await
-        .map_err(|error| format!("Cannot delete account {account_id} from {}: {error}", core_database_name(server)))?;
+    let database = core_database_name(server);
+    let result = async {
+        if server.database_engine == "postgresql" {
+            let client = connect_postgresql_database(server, &database).await?;
+            client.execute(
+                "update dbo.acct set isdeleted = true where accountid = $1 and isdeleted is not true",
+                &[&account_id],
+            ).await.map_err(|error| error.to_string())?;
+        } else {
+            let mut client = connect_sql_server_database(server, &database).await?;
+            client.execute(
+                "update dbo.acct set isdeleted = 1 where accountid = @P1 and isnull(isdeleted, 0) <> 1",
+                &[&account_id],
+            ).await.map_err(|error| error.to_string())?;
+        }
+        Ok::<(), String>(())
+    }.await;
+    result.map_err(|error| format!(
+        "Cannot delete account {account_id} from database {database} on server {}: {error}", server.name
+    ))?;
 
     Ok(())
 }
@@ -2813,6 +2851,26 @@ async fn list_module_column_info(
     .await
 }
 
+fn postgresql_child_modules_query(module_guid: &str) -> String {
+    let module_guid = metadata_sql_text(module_guid, true);
+    format!(r#"
+        select m.moduleguid, m.moduleid, m.moduledescription, m.settingmode,
+               m.parentmoduleguid, m.accountdbguid, m.themepageguid,
+               m.modulestatusguid, m.modulegroupguid,
+               d.databasename as accountdb, p.moduleid as parentmodule,
+               m.orderno, m.needlogin, tp.pageurl as themepage,
+               s.modulestatusname as modulestatus, g.modulegroupname as modulegroup
+        from dbo.modl m
+        left join dbo.acctdbse d on d.accountdbguid = m.accountdbguid
+        left join dbo.modl p on p.moduleguid = m.parentmoduleguid
+        left join dbo.thmepage tp on tp.themepageguid = m.themepageguid
+        left join dbo.msta s on s.modulestatusguid = m.modulestatusguid
+        left join dbo.modg g on g.modulegroupguid = m.modulegroupguid
+        where m.parentmoduleguid = {module_guid}
+        order by m.moduleid
+    "#)
+}
+
 #[tauri::command]
 async fn list_child_modules(
     config: OphConnectionConfig,
@@ -2820,6 +2878,11 @@ async fn list_child_modules(
     module_guid: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let server = selected_server(&config)?;
+    if server.database_engine == "postgresql" {
+        let client = connect_postgresql_database(server, &database_name).await?;
+        return query_postgresql_json(&client, &postgresql_child_modules_query(&module_guid)).await
+            .map_err(|error| format!("Cannot load child modules in {database_name} on {}: {error}", server.name));
+    }
     let mut client = connect_sql_server_database(server, &database_name).await?;
     let module_guid = module_guid.replace('\'', "''");
 
@@ -2861,6 +2924,22 @@ async fn list_child_modules(
     .await
 }
 
+fn postgresql_module_approvals_query(module_guid: &str) -> String {
+    let module_guid = metadata_sql_text(module_guid, true);
+    format!(r#"
+        select approval.approvalguid, approval.moduleguid,
+               approval.approvalgroupguid, approval.uppergroupguid,
+               coalesce(approval_group.groupid, approval.approvalgroupguid::text, '') as approvalgroup,
+               coalesce(upper_group.groupid, approval.uppergroupguid::text, '') as uppergroup,
+               approval.lvl, approval.sqlfilter, approval.zonegroup
+        from dbo.modlappr approval
+        left join dbo.ugrp approval_group on approval_group.ugroupguid = approval.approvalgroupguid
+        left join dbo.ugrp upper_group on upper_group.ugroupguid = approval.uppergroupguid
+        where approval.moduleguid = {module_guid}
+        order by approval.lvl
+    "#)
+}
+
 #[tauri::command]
 async fn list_module_approvals(
     config: OphConnectionConfig,
@@ -2868,6 +2947,11 @@ async fn list_module_approvals(
     module_guid: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let server = selected_server(&config)?;
+    if server.database_engine == "postgresql" {
+        let client = connect_postgresql_database(server, &database_name).await?;
+        return query_postgresql_json(&client, &postgresql_module_approvals_query(&module_guid)).await
+            .map_err(|error| format!("Cannot load approvals in {database_name} on {}: {error}", server.name));
+    }
     let mut client = connect_sql_server_database(server, &database_name).await?;
     let module_guid = module_guid.replace('\'', "''");
 
@@ -2899,6 +2983,62 @@ async fn list_module_approvals(
     .await
 }
 
+fn postgresql_module_numbering_query(module_guid: &str) -> String {
+    let module_guid = metadata_sql_text(module_guid, true);
+    format!(r#"
+        select docnumberguid, moduleguid, format, month, no
+        from dbo.modldocn where moduleguid = {module_guid}
+        order by format, month
+    "#)
+}
+
+fn postgresql_mail_defaults_query(account_id: &str) -> String {
+    let account_id = metadata_sql_text(account_id, true);
+    format!(r#"
+        insert into dbo.para (parameterguid, accountguid, parameterid, parameterdescription)
+        select gen_random_uuid(), a.accountguid, d.parameterid, d.description
+        from dbo.acct a
+        cross join (values ('MACT', 'Mail Action'), ('MLST', 'Mail Status')) d(parameterid, description)
+        where a.accountid = {account_id}
+          and not exists (select 1 from dbo.para p where p.accountguid = a.accountguid and upper(p.parameterid) = d.parameterid);
+
+        insert into dbo.paravalu (parametervalueguid, parameterguid, parametervalue, parameterdescription)
+        select gen_random_uuid(), p.parameterguid, d.value, d.description
+        from dbo.para p join dbo.acct a on a.accountguid = p.accountguid
+        join (values
+            ('MACT', 'DELETE', 'DELETE'), ('MACT', 'EMAIL', 'EMAIL'),
+            ('MACT', 'EXECUTE', 'EXECUTE'), ('MACT', 'FORCE', 'FORCE'),
+            ('MACT', 'REOPEN', 'REOPEN'), ('MACT', 'SAVE', 'SAVE'), ('MACT', 'WIPE', 'WIPE'),
+            ('MLST', '0', 'Draft'), ('MLST', '100', 'On Approval'),
+            ('MLST', '300', 'Rejected'), ('MLST', '400', 'Released'),
+            ('MLST', '500', 'Force'), ('MLST', '999', 'Deleted')
+        ) d(parameterid, value, description) on upper(p.parameterid) = d.parameterid
+        where a.accountid = {account_id}
+          and not exists (select 1 from dbo.paravalu v where v.parameterguid = p.parameterguid and upper(v.parametervalue) = upper(d.value));
+    "#)
+}
+
+fn postgresql_module_mails_query(module_guid: &str) -> String {
+    let module_guid = metadata_sql_text(module_guid, true);
+    format!(r#"
+        select mm.modulemailguid, mm.moduleguid, mm.mailguid,
+               coalesce(mail_profile.profilename, mail_profile.displayname, mm.mailguid::text, '') as mail,
+               mm.actionguid, coalesce(action_value.parametervalue, mm.actionguid::text, '') as action,
+               mm.tokenstatus, coalesce(status_values.status, '') as status,
+               mm.additional, mm.cc, mm.subject, mm.body, mm.reportattachment, mm.definedtable
+        from dbo.modlmail mm
+        left join dbo.mail mail_profile on mail_profile.mailguid = mm.mailguid
+        left join dbo.paravalu action_value on action_value.parametervalueguid = mm.actionguid
+        left join lateral (
+            select string_agg(coalesce(status_value.parameterdescription, status_value.parametervalue, token.value), ', ' order by token.ordinality) as status
+            from unnest(string_to_array(coalesce(mm.tokenstatus, ''), '*')) with ordinality token(value, ordinality)
+            left join dbo.paravalu status_value on status_value.parametervalueguid::text = btrim(token.value)
+            where btrim(token.value) <> ''
+        ) status_values on true
+        where mm.moduleguid = {module_guid}
+    "#)
+}
+
 #[tauri::command]
 async fn list_module_numbering(
     config: OphConnectionConfig,
@@ -2906,6 +3046,11 @@ async fn list_module_numbering(
     module_guid: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let server = selected_server(&config)?;
+    if server.database_engine == "postgresql" {
+        let client = connect_postgresql_database(server, &database_name).await?;
+        return query_postgresql_json(&client, &postgresql_module_numbering_query(&module_guid)).await
+            .map_err(|error| format!("Cannot load numbering in {database_name} on {}: {error}", server.name));
+    }
     let mut client = connect_sql_server_database(server, &database_name).await?;
     let module_guid = module_guid.replace('\'', "''");
 
@@ -2939,6 +3084,20 @@ async fn list_module_mails(
     module_guid: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let server = selected_server(&config)?;
+    if server.database_engine == "postgresql" {
+        let mut client = connect_postgresql_database(server, &database_name).await?;
+        let account = client.query_opt("select accountguid::text from dbo.acct where accountid = $1", &[&account_id]).await
+            .map_err(|error| format!("Cannot find account {account_id} in {database_name}: {error}"))?;
+        if account.is_none() {
+            return Err(format!("Cannot initialize mail parameters: account {account_id} was not found in {database_name}."));
+        }
+        let transaction = client.transaction().await.map_err(|error| error.to_string())?;
+        transaction.batch_execute(&postgresql_mail_defaults_query(&account_id)).await
+            .map_err(|error| format!("Cannot initialize mail parameters for {account_id} in {database_name}: {error}"))?;
+        transaction.commit().await.map_err(|error| error.to_string())?;
+        return query_postgresql_json(&client, &postgresql_module_mails_query(&module_guid)).await
+            .map_err(|error| format!("Cannot load mail templates in {database_name} on {}: {error}", server.name));
+    }
     let mut client = connect_sql_server_database(server, &database_name).await?;
     let module_guid = module_guid.replace('\'', "''");
     let account_id = escape_sql_value(&account_id);
@@ -3043,7 +3202,7 @@ async fn list_modules(
     if server.database_engine == "postgresql" {
         let client = connect_postgresql_database(server, &database_name).await?;
         return query_postgresql_json(&client, &format!(r#"
-            select m.moduleguid, m.moduleid, m.moduledescription, m.settingmode,
+            select m.moduleguid, m.moduleid, m.moduledescription, m.settingmode, m.parentmoduleguid,
                    m.accountdbguid, m.themepageguid, m.modulestatusguid, m.modulegroupguid,
                    d.databasename as accountdb, p.moduleid as parentmodule,
                    m.orderno, m.needlogin, tp.pageurl as themepage,
@@ -3072,6 +3231,7 @@ async fn list_modules(
                 m.moduleid,
                 m.moduledescription,
                 m.settingmode,
+                m.parentmoduleguid,
                 m.accountdbguid,
                 m.themepageguid,
                 m.modulestatusguid,
@@ -3763,6 +3923,18 @@ mod tests {
             "authType": "sql", "status": "online", "databases": 1, "lastChecked": "",
             "defaultDatabase": "Customer Demo-2026"
         })
+    }
+
+    #[test]
+    fn metadata_literals_preserve_reports_and_nullable_references_for_both_engines() {
+        assert_eq!(super::metadata_sql_text("O'Brien\\report", true), "E'O''Brien\\\\report'");
+        assert_eq!(super::metadata_sql_text("O'Brien\\report", false), "N'O''Brien\\report'");
+        let row = serde_json::json!({"moduleguid": "", "needlogin": false, "orderno": 2});
+        for postgresql in [false, true] {
+            assert_eq!(super::metadata_draft_sql_value(&row, "moduleguid", postgresql), "null");
+        }
+        assert_eq!(super::metadata_draft_sql_value(&row, "needlogin", true), "E'false'");
+        assert_eq!(super::metadata_draft_sql_value(&row, "orderno", true), "E'2'");
     }
 
     #[test]
